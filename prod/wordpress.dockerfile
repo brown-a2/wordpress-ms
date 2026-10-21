@@ -1,5 +1,5 @@
 # Base WordPress image version
-ARG WORDPRESS_VERSION=7.1.2
+ARG WORDPRESS_VERSION=7.1.3
 
 # WordPress core patch. When PATCH_WORDPRESS_VERSION is set, the image runs that
 # WordPress release instead of the one in the base image: the core-patch stage
@@ -14,8 +14,8 @@ ARG WORDPRESS_VERSION=7.1.2
 # (https://wordpress.org/wordpress-<version>.zip.sha1), not a SHA-256. To pin a
 # release, download the .zip, check it against that SHA-1, then put its
 # sha256sum here. Change the two ARGs together.
-ARG PATCH_WORDPRESS_VERSION=7.1.3
-ARG PATCH_WORDPRESS_SHA256=eb58a90ed55147f90f7bd55d0d3334960a69b7e8a4cc142c8ddfea8965218227
+ARG PATCH_WORDPRESS_VERSION=
+ARG PATCH_WORDPRESS_SHA256=
 
 # Core patch stage: stages PATCH_WORDPRESS_VERSION's wp-admin, wp-includes and
 # top-level files in /tmp/core. The release's wp-content (default themes,
