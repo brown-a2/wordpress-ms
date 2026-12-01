@@ -46,8 +46,9 @@ data:
         gzip_http_version 1.1;
         gzip_types text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript;
 
-        include /etc/nginx/conf.d/*.conf;
-        include /etc/nginx/sites-enabled/*;
+        # No include of /etc/nginx/conf.d: the nginx-unprivileged image ships a
+        # default.conf there that also listens on 8080 and would answer for
+        # Host: localhost. Everything this pod serves is defined below.
 
         upstream wordpress {
             server 127.0.0.1:9000;
@@ -66,7 +67,9 @@ data:
             "~*webp" ".webp";
         }
 
-        fastcgi_cache_path /etc/nginx/cache levels=1:2 keys_zone=WPCACHE:100m inactive=60m;
+        # Under /var/cache/nginx, which the nginx-unprivileged image makes
+        # writable for its UID 101. /etc/nginx is not writable at runtime.
+        fastcgi_cache_path /var/cache/nginx/wpcache levels=1:2 keys_zone=WPCACHE:100m inactive=60m;
         fastcgi_cache_key "$scheme$request_method$host$request_uri";
         fastcgi_cache_use_stale error timeout invalid_header http_500;
         fastcgi_ignore_headers Cache-Control Expires Set-Cookie;
@@ -123,6 +126,13 @@ data:
                 try_files $uri $uri/ /index.php?$args;
             }
 
+            # Health endpoint - internal only, served on 8090. An exact-match
+            # location beats the \.php$ regex below, so it cannot be reached
+            # from the ingress.
+            location = /healthz.php {
+                deny all;
+            }
+
             # Regex locations match in file order, so these denies must come
             # before the PHP handler or they never apply.
             location ~ /\.(?!well-known).* {
@@ -177,6 +187,52 @@ data:
                 access_log off;
                 log_not_found off;
                 expires max;
+            }
+        }
+
+        # PHP-FPM health and metrics listener. Internal only: the Service and
+        # ingress route 8080 and never 8090. The kubelet's readiness probe for
+        # the nginx container reads /healthz here.
+        server {
+            listen 8090;
+            listen [::]:8090;
+            server_name _;
+
+            root /var/www/html;
+            access_log off;
+
+            # SCRIPT_FILENAME must be set even though no such file exists:
+            # php-fpm only matches ping.path/pm.status_path once a primary
+            # script has been resolved.
+            location = /fpm-ping {
+                include fastcgi_params;
+                fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+                fastcgi_pass wordpress;
+            }
+
+            location = /fpm-status {
+                include fastcgi_params;
+                fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+                fastcgi_pass wordpress;
+            }
+
+            # /healthz        shallow, read by the readiness probe. No database.
+            # /healthz/deep   adds a real query, for manual checks.
+            location = /healthz {
+                include fastcgi_params;
+                fastcgi_param SCRIPT_FILENAME /var/www/html/healthz.php;
+                fastcgi_pass wordpress;
+            }
+
+            location = /healthz/deep {
+                include fastcgi_params;
+                fastcgi_param SCRIPT_FILENAME /var/www/html/healthz.php;
+                fastcgi_param WP_HEALTH_DEEP 1;
+                fastcgi_pass wordpress;
+            }
+
+            location / {
+                return 404;
             }
         }
     }

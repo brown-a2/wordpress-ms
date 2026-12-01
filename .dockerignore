@@ -6,6 +6,7 @@
 
 # Other
 .git
+**/.git
 .DS_Store
 .env
 .env.local
@@ -18,3 +19,6 @@ auth.json
 !/wordpress/wp-content/mu-plugins
 
 wordpress_data/
+
+# Local MariaDB dumps and backups never belong in an image
+*.sql.gz

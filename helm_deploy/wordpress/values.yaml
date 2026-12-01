@@ -5,6 +5,17 @@ env: "prod"
 replicaCount:
   prod: 2
 
+## @param Container images
+##
+## wordpress and wptools are built and pushed by bin/build-k8s.sh, which prints
+## the tags to put here. Both are built from the same commit, so bump them
+## together.
+images:
+  wordpress: browna2/wordpress-ms:7.1.5-php8.5-fpm-dhi-20261201212116
+  wptools: browna2/wordpress-ms-wptools:7.1.5-php8.5-fpm-dhi-20261201212116
+  # Unprivileged build of nginx: runs as UID 101 and listens on 8080.
+  nginx: nginxinc/nginx-unprivileged:1.30-alpine
+
 ## @param WP,SMTP
 wordpress:
   extraEnvVars:

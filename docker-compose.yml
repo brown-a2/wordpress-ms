@@ -42,10 +42,13 @@ services:
 
   wordpress:
     container_name: wordpress
+    # The same hardened image as prod, with composer run inside the build.
+    # Pulling it needs `docker login dhi.io`.
     build:
       context: .
-      dockerfile: local/wordpress.dockerfile
+      dockerfile: prod/wordpress.dockerfile
       args:
+        WP_CONTENT_FROM: composer
         COMPOSER_AUTH: ${COMPOSER_AUTH}
     restart: unless-stopped
     depends_on:
@@ -65,6 +68,29 @@ services:
       S3_UPLOADS_BUCKET: ""
       S3_UPLOADS_KEY: ""
       S3_UPLOADS_SECRET: ""
+      SERVER_NAME: "ox.docker"
+    volumes:
+      - ./wordpress_data:/var/www/html:delegated
+    networks:
+      - totoronet
+
+  # Database tooling sidecar: the hardened WordPress image has no mysql client.
+  #   docker compose exec wptools wp db query "SELECT 1"
+  #   docker compose exec wptools wp db export /scratch/dump.sql
+  wptools:
+    container_name: wptools
+    build:
+      context: .
+      dockerfile: prod/wptools.dockerfile
+    depends_on:
+      - wordpress
+      - mariadb
+    environment:
+      WORDPRESS_DB_HOST: mariadb:3306
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: wordpress
+      WORDPRESS_DB_NAME: wordpress
+      WP_ENVIRONMENT_TYPE: local
       SERVER_NAME: "ox.docker"
     volumes:
       - ./wordpress_data:/var/www/html:delegated

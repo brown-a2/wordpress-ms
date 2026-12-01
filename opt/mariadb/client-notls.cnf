@@ -1,0 +1,13 @@
+# MariaDB client settings for the wptools sidecar (prod/wptools.dockerfile),
+# installed as /etc/my.cnf.d/client-notls.cnf.
+#
+# The in-cluster mariadb runs without TLS (skip-ssl in
+# helm_deploy/wordpress/templates/mariadb-config.yaml), as does the local
+# docker-compose one. Recent MariaDB clients attempt TLS by default, so without
+# this `mariadb` and `mariadb-check` fail with:
+#   Got error: 2026: TLS/SSL error: SSL is required, but the server does not
+#   support it when trying to connect
+#
+# Remove this file (and opt/wp-cli/wp-cli.yml) if the database ever gets TLS.
+[client]
+ssl = 0

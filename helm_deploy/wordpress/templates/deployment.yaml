@@ -10,39 +10,33 @@ spec:
   selector:
     matchLabels:
       app: wordpress-ms
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      # Zero, so a rollout never drops below the desired number of pods: it
+      # adds a new pod, waits for it to pass readiness, then stops an old one.
+      maxUnavailable: 0
   template:
     metadata:
       labels:
         app: wordpress-ms
     spec:
-      initContainers:
-        - name: wordpress-init
-          image: browna2/wordpress-ms:7.1.3-php8.5-fpm-alpine-20261021203855
-          command: ["sh", "-c", "cp -rn /var/www/html/. /wordpress-data/"]
-          volumeMounts:
-            - name: wordpress-data
-              mountPath: /wordpress-data
+      terminationGracePeriodSeconds: 35
+      # The hardened WordPress image runs as UID 65532. fsGroup makes the shared
+      # emptyDir group-owned and setgid so the wordpress and wptools containers
+      # can both write into it.
+      #
+      # It does not make the volume's own directory writable: that stays owned
+      # by root, so the entrypoint's tar still cannot chmod the mount point. See
+      # opt/scripts/startup-patch.sh, which tolerates exactly that one failure.
+      securityContext:
+        fsGroup: 65532
       containers:
         - name: wordpress
-          image: browna2/wordpress-ms:7.1.3-php8.5-fpm-alpine-20261021203855
+          image: {{ .Values.images.wordpress }}
           ports:
             - containerPort: 9000
-          readinessProbe:
-            exec:
-              command:
-                - php-fpm
-                - -t
-            initialDelaySeconds: 10
-            periodSeconds: 5
-            failureThreshold: 6
-          livenessProbe:
-            exec:
-              command:
-                - php-fpm
-                - -t
-            initialDelaySeconds: 20
-            periodSeconds: 10
-            failureThreshold: 3
           envFrom:
             - configMapRef:
                 name: wordpress-ms-smtp-config
@@ -51,15 +45,71 @@ spec:
           volumeMounts:
             - name: wordpress-data
               mountPath: /var/www/html
+          # Has the entrypoint finished (core copied into the webroot, config.sh
+          # run) and is php-fpm listening on 127.0.0.1:9000? Uses the image's
+          # PHP CLI, so it needs nothing else in the image.
+          #
+          # failureThreshold 120 (240s) has to exceed however long the
+          # entrypoint takes, or the container is killed and restarted in a loop.
+          startupProbe:
+            exec:
+              command:
+                - php
+                - -r
+                # Quoted: the ": " inside would otherwise make YAML read this
+                # sequence entry as a mapping, not a string.
+                - "exit(@fsockopen('127.0.0.1', 9000, $e, $s, 1) ? 0 : 1);"
+            periodSeconds: 2
+            timeoutSeconds: 5
+            failureThreshold: 120
+          # No readinessProbe here, on purpose. php-fpm listens on 127.0.0.1
+          # (opt/php/www.conf), so a tcpSocket probe - which connects to the pod
+          # IP - would always fail. nginx's readinessProbe below requests
+          # /healthz, which goes through php-fpm, so this container is still
+          # checked.
+          #
+          # preStop: keep serving for 10s while the ingress stops routing to
+          # this pod, then Kubernetes sends SIGQUIT, which lets php-fpm finish
+          # in-flight requests. Sleep plus shutdown must fit in the 35s
+          # terminationGracePeriodSeconds.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 10"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
         - name: nginx
-          image: nginx:1.30-alpine
+          image: {{ .Values.images.nginx }}
           ports:
             - containerPort: 8080
+            # Health and php-fpm status listener. Internal only: the Service
+            # routes 8080 and never this one.
+            - name: fpm-status
+              containerPort: 8090
+          volumeMounts:
+            - name: nginx-config-volume
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+            - name: wordpress-data
+              mountPath: /var/www/html
+          # The only readiness probe in the pod. /healthz (opt/php/healthz.php)
+          # proves nginx is up, FastCGI reaches php-fpm, PHP executes and the
+          # webroot holds a readable WordPress. It does not query the database:
+          # every pod shares one, so a database check would mark every pod
+          # unready at once.
           readinessProbe:
-            tcpSocket:
-              port: 8080
-            initialDelaySeconds: 15
+            httpGet:
+              path: /healthz
+              port: 8090
+            initialDelaySeconds: 5
             periodSeconds: 5
+            timeoutSeconds: 5
             failureThreshold: 6
           livenessProbe:
             tcpSocket:
@@ -67,20 +117,65 @@ spec:
             initialDelaySeconds: 25
             periodSeconds: 10
             failureThreshold: 3
+          # The one that matters: nginx stops accepting connections as soon as
+          # it is signalled, so without the sleep, requests the ingress sends
+          # while it catches up are refused with a 502.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 10"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+        # Database tooling sidecar. The hardened WordPress image ships no mysql
+        # client, so `wp db` subcommands run here:
+        #
+        #   kubectl -n wordpress-ms-prod exec deploy/wordpress-ms -c wptools -- wp db query "SELECT 1"
+        #
+        # Containers in a pod share a network namespace but not a filesystem,
+        # so a PHP RCE in the wordpress container cannot execute this
+        # container's mysql binary. Idle, with no listening service and no
+        # probes, so it adds no attack surface and never affects readiness.
+        - name: wptools
+          image: {{ .Values.images.wptools }}
+          workingDir: /var/www/html
+          resources:
+            limits:
+              cpu: "1000m"
+              memory: "256Mi"
+            requests:
+              cpu: "10m"
+              memory: "32Mi"
+          envFrom:
+            - configMapRef:
+                name: wordpress-ms-smtp-config
+            - secretRef:
+                name: wordpress-ms-secrets
           volumeMounts:
-            - name: nginx-config-volume
-              mountPath: /etc/nginx/nginx.conf
-              subPath: nginx.conf
+            # wp-cli reads wp-config.php from here for the database credentials.
             - name: wordpress-data
               mountPath: /var/www/html
+            # Exports go here, not under the webroot where nginx could serve them.
+            - name: wptools-scratch
+              mountPath: /scratch
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
       volumes:
         - name: wordpress-data
+          emptyDir: {}
+        - name: wptools-scratch
           emptyDir: {}
         - name: nginx-config-volume
           configMap:
             name: nginx-config
-  strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 1
-      maxUnavailable: 1
