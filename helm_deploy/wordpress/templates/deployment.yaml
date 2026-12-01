@@ -21,6 +21,12 @@ spec:
     metadata:
       labels:
         app: wordpress-ms
+      annotations:
+        # nginx.conf is mounted with subPath, and Kubernetes never updates a
+        # subPath mount in a running pod. Hashing the ConfigMap into the pod
+        # template means any nginx config change also changes the template,
+        # so a sync rolls the pods and they pick up the new config.
+        checksum/nginx-config: {{ include (print $.Template.BasePath "/nginx-config.yaml") . | sha256sum }}
     spec:
       terminationGracePeriodSeconds: 35
       # The hardened WordPress image runs as UID 65532. fsGroup makes the shared

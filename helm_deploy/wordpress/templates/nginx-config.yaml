@@ -31,7 +31,10 @@ data:
         fastcgi_buffers 16 16k; 
         fastcgi_buffer_size 32k;
 
-        client_max_body_size 128M;
+        # A little above PHP's post_max_size/upload_max_filesize (20M,
+        # opt/php/php.ini), so oversized bodies are refused here before they
+        # are read in, rather than buffered and then rejected by PHP.
+        client_max_body_size 25M;
 
         ssl_protocols TLSv1.2 TLSv1.3;
         ssl_prefer_server_ciphers on;
@@ -72,7 +75,10 @@ data:
         fastcgi_cache_path /var/cache/nginx/wpcache levels=1:2 keys_zone=WPCACHE:100m inactive=60m;
         fastcgi_cache_key "$scheme$request_method$host$request_uri";
         fastcgi_cache_use_stale error timeout invalid_header http_500;
-        fastcgi_ignore_headers Cache-Control Expires Set-Cookie;
+        # Set-Cookie is deliberately NOT ignored: a response that sets a cookie
+        # is never cached, so one visitor's cookie (a plugin session, say) can
+        # never be stored and replayed to everyone else.
+        fastcgi_ignore_headers Cache-Control Expires;
 
         server {
             listen 8080 default_server;
@@ -133,9 +139,27 @@ data:
                 deny all;
             }
 
+            # Composer packages are copied to wp-content/vendor. They are
+            # libraries loaded by the autoloader, never web entry points, so
+            # nothing under it is served or executed. ^~ makes this prefix win
+            # over every regex location below, including the PHP handler.
+            location ^~ /wp-content/vendor/ {
+                deny all;
+            }
+
             # Regex locations match in file order, so these denies must come
             # before the PHP handler or they never apply.
             location ~ /\.(?!well-known).* {
+                deny all;
+            }
+
+            # Dumps, logs and editor/backup leftovers.
+            location ~* \.(sql|log|bak|old|orig|swp|dist)$ {
+                deny all;
+            }
+
+            # Core files that only disclose the WordPress version.
+            location ~* ^/(readme\.html|license\.txt|wp-config-sample\.php)$ {
                 deny all;
             }
 
@@ -144,6 +168,11 @@ data:
             }
 
             location ~ \.php$ {
+                # Only hand php-fpm a script that exists. Scanner probes for
+                # missing .php files get a 404 here instead of occupying a
+                # worker, and path-info tricks like /image.jpg/x.php cannot
+                # reach PHP.
+                try_files $uri =404;
                 include fastcgi_params;
                 fastcgi_param SERVER_NAME $host;  # FIX: pass actual domain not server_name _
                 fastcgi_buffers 16 16k;
@@ -201,16 +230,29 @@ data:
             root /var/www/html;
             access_log off;
 
+            # /fpm-ping, /fpm-status and /healthz/deep are for operators only
+            # (kubectl exec ... -c nginx -- wget -qO- localhost:8090/fpm-status).
+            # The pod IP is reachable from every pod in the cluster, and
+            # /fpm-status?full lists in-flight request URIs, so they only answer
+            # on loopback. /healthz stays open: the kubelet probes it from the
+            # node.
+            #
             # SCRIPT_FILENAME must be set even though no such file exists:
             # php-fpm only matches ping.path/pm.status_path once a primary
             # script has been resolved.
             location = /fpm-ping {
+                allow 127.0.0.1;
+                allow ::1;
+                deny all;
                 include fastcgi_params;
                 fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
                 fastcgi_pass wordpress;
             }
 
             location = /fpm-status {
+                allow 127.0.0.1;
+                allow ::1;
+                deny all;
                 include fastcgi_params;
                 fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
                 fastcgi_pass wordpress;
@@ -225,6 +267,9 @@ data:
             }
 
             location = /healthz/deep {
+                allow 127.0.0.1;
+                allow ::1;
+                deny all;
                 include fastcgi_params;
                 fastcgi_param SCRIPT_FILENAME /var/www/html/healthz.php;
                 fastcgi_param WP_HEALTH_DEEP 1;
